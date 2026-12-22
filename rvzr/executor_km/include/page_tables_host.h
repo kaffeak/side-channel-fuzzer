@@ -25,6 +25,7 @@ extern sandbox_pteps_t *sandbox_pteps;
 
 pte_t *get_pte(uint64_t hva);
 
+int invalidate_host_pte_cache(void);
 int cache_host_pteps(void);
 int store_orig_host_permissions(void);
 int restore_orig_host_permissions(void);

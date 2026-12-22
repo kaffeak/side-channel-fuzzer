@@ -53,7 +53,7 @@ static int start_batch_input_parsing(const char *buf)
     // Get the number of inputs
     uint64_t new_n_inputs = ((uint64_t *)buf)[1];
     ASSERT(new_n_inputs != 0, "start_batch_input_parsing");
-    ASSERT_MSG((int)new_n_inputs <= MAX_INPUTS, "start_batch_input_parsing",
+    ASSERT_MSG(new_n_inputs <= MAX_INPUTS, "start_batch_input_parsing",
                "n_inputs (%llu) > MAX_INPUTS (%u)\n", new_n_inputs, MAX_INPUTS);
     ret += 8;
 
@@ -97,6 +97,8 @@ ssize_t parse_input_buffer(const char *buf, size_t count, bool *finished)
         // Consume the fixed-size part of the batch
         // We assume that this part is small enough to fit into the minimum buffer size,
         // thus it does not require multiple calls to this function
+        if (count < BATCH_HEADER_SIZE)
+            return -EINVAL;
         consumed_bytes = start_batch_input_parsing(buf);
         cursor += consumed_bytes;
         if (consumed_bytes <= 0)
@@ -178,6 +180,8 @@ input_fragment_t *get_input_fragment_unsafe(uint64_t input_id, uint64_t actor_id
 /// Getter for is_receiving_inputs
 ///
 bool input_parsing_completed(void) { return !is_receiving_inputs; }
+
+uint64_t input_upload_offset(void) { return input_parsing_completed() ? 0 : cursor; }
 
 // =================================================================================================
 int init_input_parser(void)

@@ -60,6 +60,7 @@ extern test_case_t *test_case;
 
 ssize_t parse_test_case_buffer(const char *buf, size_t count, bool *finished);
 bool tc_parsing_completed(void);
+uint64_t tc_upload_offset(void);
 int init_test_case_parser(void);
 // Explicit destructive stream reset, not readiness publication or sandbox cleanup.
 // Caller must exclude all parser/resource consumers and invalidate preparation.

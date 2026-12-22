@@ -29,7 +29,7 @@ def _function(filename: str, name: str) -> str:
     path = _KERNEL / filename
     source = path.read_text(encoding="utf-8")
     # Current top-level definitions only; fail closed, no body rewriting.
-    prefix = rf"^(?:static (?:inline )?)?(?:int|ssize_t) {name}\([^;{{}}]*\)"
+    prefix = rf"^(?:static (?:inline )?)?(?:int|ssize_t|void) {name}\([^;{{}}]*\)"
     pattern = prefix + r"(?: \{[^\n{}]*\}$|\n\{\n.*?^\}$)"
     matches = list(re.finditer(pattern, source, re.MULTILINE | re.DOTALL))
     if len(matches) != 1:
@@ -112,6 +112,76 @@ class PteRecoveryErrorTest(unittest.TestCase):
                                UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
         if os.environ.get("RVZR_PARSER_VERBOSE") == "1":
             print(json.dumps({"command": command, "build_diagnostics": result.stderr}))
+
+        # Exercise the actual snapshot loops on ordinary host integers only.
+        snapshot = directory / "snapshots.c"
+        header = (_KERNEL / "include/page_tables_host.h").read_text(encoding="utf-8")
+        source = (_KERNEL / "page_tables_host.c").read_text(encoding="utf-8")
+        functions = ("invalidate_host_pte_cache", "cache_host_pteps",
+                     "store_orig_host_permissions", "restore_pte",
+                     "restore_orig_host_permissions", "set_faulty_page_host_permissions",
+                     "restore_faulty_page_host_permissions")
+        snapshot.write_text('''
+#include "compat.h"
+#include "actor.h"
+#include "sandbox_manager.h"
+#include "shortcuts.h"
+#include <assert.h>
+typedef uint64_t pte_t_;
+typedef struct { uint64_t pte; } pte_t;
+#define MODIFIABLE_PTE_BITS 1
+static pte_t entries[2 * (N_DATA_PAGES_PER_ACTOR + N_CODE_PAGES_PER_ACTOR) + N_UTIL_PAGES];
+static size_t index_next, invalidations;
+static pte_t *get_pte(uint64_t va) { (void)va; return &entries[index_next++]; }
+#define native_page_invalidate(va) ((void)(va), invalidations++)
+size_t n_actors = 2;
+actor_metadata_t *actors = (actor_metadata_t[2]){{0}};
+static actor_data_t data_area[2];
+static actor_code_t code_area[2];
+static util_t utility;
+sandbox_t *sandbox = &(sandbox_t){.data = data_area, .code = code_area, .util = &utility};
+''' + header[header.index("typedef struct"):header.index("extern sandbox_pteps_t")] +
+            source[source.index("sandbox_pteps_t *sandbox_pteps;"):
+                   source.index("// ===", source.index("static size_t faulty_pending;"))] +
+            "".join(_function("page_tables_host.c", f) for f in functions) + '''
+int main(void)
+{
+    pte_t_ *data[2*N_DATA_PAGES_PER_ACTOR], *code[2*N_CODE_PAGES_PER_ACTOR], *util[N_UTIL_PAGES];
+    pte_t_ d[2*N_DATA_PAGES_PER_ACTOR], c[2*N_CODE_PAGES_PER_ACTOR], u[N_UTIL_PAGES], f[2];
+    sandbox_pteps = &(sandbox_pteps_t){data, code, util};
+    orig_ptes = &(sandbox_ptes_t){d, c, u};
+    faulty_ptes = f;
+    assert(cache_host_pteps() == 0);
+    assert(restore_orig_host_permissions() < 0);
+    *data[FAULTY_PAGE_ID] = 7;
+    assert(store_orig_host_permissions() == 0);
+    assert(invalidate_host_pte_cache() < 0);
+    restore_faulty_page_host_permissions();
+    assert(!invalidations && *data[FAULTY_PAGE_ID] == 7);
+    set_faulty_page_host_permissions();
+    assert(*data[FAULTY_PAGE_ID] == 6);
+    assert(restore_orig_host_permissions() < 0);
+    restore_faulty_page_host_permissions();
+    assert(*data[FAULTY_PAGE_ID] == 7 && invalidations == 3);
+    restore_faulty_page_host_permissions();
+    assert(invalidations == 3);
+    *code[0] = 9;
+    assert(!restore_orig_host_permissions() && !*code[0]);
+    assert(restore_orig_host_permissions() < 0);
+    assert(!invalidate_host_pte_cache());
+    assert(store_orig_host_permissions() < 0);
+    return 0;
+}
+''', encoding="utf-8")
+        command[-3:] = [str(snapshot), "-o", str(directory / "snapshots")]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+
+    def test_host_snapshot_lifetime(self) -> None:
+        result = subprocess.run([str(self.binary.with_name("snapshots"))], capture_output=True,
+                                text=True, env=self.environment, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def records(self, stage: str, status: str, *, setup_error: bool = False) -> Dict[str, Any]:
         result = subprocess.run([str(self.binary), stage, status,

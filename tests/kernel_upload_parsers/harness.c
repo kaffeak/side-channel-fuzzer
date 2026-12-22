@@ -48,8 +48,8 @@ uint64_t host_tc_cursor(void);
 uint64_t host_input_cursor(void);
 bool host_tc_idle(void);
 bool host_input_idle(void);
-ssize_t host_test_case_store(const char *buf, size_t count);
-ssize_t host_inputs_store(const char *buf, size_t count);
+ssize_t host_test_case_store(char *buf, loff_t pos, size_t count);
+ssize_t host_inputs_store(char *buf, loff_t pos, size_t count);
 ssize_t host_trace_show(char *buf);
 ssize_t host_inputs_show(char *buf);
 ssize_t host_print_data_base_show(char *buf);
@@ -255,7 +255,7 @@ static void emit(const char *event, size_t requested, ssize_t ret)
     fflush(stdout); /* Preserve preceding observations if the next call trips ASan. */
 }
 
-static ssize_t feed(const char *source, size_t count)
+static ssize_t feed(const char *source, size_t count, size_t pos)
 {
     if (++calls > MAX_CALLS)
         fatal("parser call bound exceeded");
@@ -271,7 +271,7 @@ static ssize_t feed(const char *source, size_t count)
     if (use_store) {
         size_t previous_calls = parser_calls;
         ready_before_call = use_inputs ? inputs_ready : tc_ready;
-        ret = use_inputs ? host_inputs_store(buffer, count) : host_test_case_store(buffer, count);
+        ret = use_inputs ? host_inputs_store(buffer, pos, count) : host_test_case_store(buffer, pos, count);
         if (parser_calls != previous_calls + 1 &&
             !(use_inputs && parser_calls == previous_calls && ret < 0))
             fatal("unexpected production parser call count");
@@ -401,7 +401,7 @@ static void upload_fixture(const char *path, bool input, bool incomplete)
     use_store = true;
     while (remaining) {
         size_t requested = remaining < PAGE_SIZE ? remaining : PAGE_SIZE;
-        ssize_t ret = feed(data + offset, requested);
+        ssize_t ret = feed(data + offset, requested, offset);
         if (ret < 0) break; /* Retained in JSON; the scenario can test subsequent trace rejection. */
         if (!ret || (size_t)ret > requested) fatal("invalid upload consumption");
         offset += (size_t)ret;
@@ -425,9 +425,7 @@ static void admission_record(const char *operation, ssize_t ret, bool unchanged)
 
 static void observe_resource_readers(void)
 {
-    /* Real readers, bounded owned backing. Never use poison pointers to infer a defect.
-     * The binary reader's separate count/offset defect is not exercised: full page, pos=0.
-     */
+    /* Real readers with bounded owned backing. */
     ssize_t (*readers[])(char *) = {host_inputs_show, host_print_data_base_show,
                                   host_print_code_base_show, host_test_case_bin_read};
     const char *names[] = {"inputs_show", "data_base", "code_base", "binary"};
@@ -476,9 +474,9 @@ static int terminal_admission_scenario(int argc, char **argv)
         char data[MAX_FILE];
         for (size_t repeat = 0; repeat < 2; repeat++) {
             (void)read_fixture(argv[3], data);
-            admission_record("test_upload", host_test_case_store(data, 16), true);
+            admission_record("test_upload", host_test_case_store(data, 0, 16), true);
             (void)read_fixture(argv[4], data);
-            admission_record("input_upload", host_inputs_store(data, 16), true);
+            admission_record("input_upload", host_inputs_store(data, 0, 16), true);
             ssize_t ret = observe_trace(repeat + 2);
             admission_record("retrace", ret, true);
             observe_resource_readers();
@@ -548,7 +546,7 @@ static void upload_header(const char *path, bool input)
     use_inputs = input;
     use_store = true;
     /* Observe only this response: do not reinterpret unconsumed retry bytes as a new header. */
-    (void)feed(header, sizeof(header));
+    (void)feed(header, sizeof(header), 0);
     upload_id++;
 }
 
@@ -557,7 +555,8 @@ static int recovery_scenario(int argc, char **argv)
     if (argc != 6) fatal("usage: harness recover SCENARIO RCBF RDBF WRONG_ACTOR_RDBF");
     bool tc = !strcmp(argv[2], "rcbf-interrupted");
     bool error = !strcmp(argv[2], "rdbf-error");
-    if (!tc && !error && strcmp(argv[2], "rdbf-interrupted"))
+    bool replace = !strcmp(argv[2], "rdbf-replace");
+    if (!tc && !error && !replace && strcmp(argv[2], "rdbf-interrupted"))
         fatal("unknown bounded recovery scenario");
     if (init_test_case_parser() || init_input_parser()) fatal("parser initialization failed");
     measurements = owned_measurements;
@@ -575,7 +574,8 @@ static int recovery_scenario(int argc, char **argv)
         } else {
             upload_fixture(argv[4], true, true);
             observe_trace(0);
-            upload_header(argv[4], true);
+            if (replace) upload_fixture(argv[4], true, false);
+            else upload_header(argv[4], true);
         }
     }
     observe_trace(1); /* Only the counted host stub can run; never test-case instructions. */
@@ -643,7 +643,7 @@ static void reset_upload(const char *path, bool input, bool incomplete)
     use_store = false; // Call actual parsers directly, never change callback admission.
     while (remaining) {
         size_t requested = remaining < PAGE_SIZE ? remaining : PAGE_SIZE;
-        ssize_t ret = feed(data + offset, requested);
+        ssize_t ret = feed(data + offset, requested, offset);
         if (ret < 0) break;
         if (!ret || (size_t)ret > requested) fatal("invalid reset upload consumption");
         offset += (size_t)ret;
@@ -728,8 +728,45 @@ static int reset_scenario(int argc, char **argv)
 
 #include "attempt_upload_scenarios.inc"
 
+ssize_t host_read_at(bool status, char *buf, loff_t pos, size_t count);
+
+static int check_bounds(void)
+{
+    char buf[PAGE_SIZE] = {0};
+    loff_t size = sizeof(owned_actor_code);
+    n_actors = 1;
+    loaded_test_case_entry = (uint8_t *)&owned_actor_code;
+    memset(&owned_actor_code, 7, sizeof(owned_actor_code));
+    if (host_read_at(false, buf, 0, 1) != -EIO) fatal("unready read");
+    tc_ready = true;
+    if (host_read_at(false, buf, -1, 1) != -EINVAL ||
+        host_read_at(false, buf, size, 1) || host_read_at(false, buf, 0, 0) ||
+        host_read_at(false, buf, 0, 1) != 1 || buf[0] != 7 || buf[1] ||
+        host_read_at(false, buf, size - 1, 8) != 1 || buf[1])
+        fatal("binary read bounds");
+    inputs_ready = true;
+    if (host_read_at(true, buf, 0, 1) != 1 || buf[0] != '1' || buf[1] ||
+        host_read_at(true, buf, 1, 2) != 1 || buf[0] != '\n' || buf[1] ||
+        host_read_at(true, buf, 2, 1))
+        fatal("input status bounds");
+    if (host_inputs_store(buf, 1, 16) != -EINVAL || inputs_ready ||
+        host_inputs_store(buf, 0, 15) != -EINVAL ||
+        host_test_case_store(buf, 1, 16) != -EINVAL || tc_ready ||
+        host_test_case_store(buf, 0, 15) != -EINVAL)
+        fatal("upload bounds");
+    puts("bounds ok");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "bounds")) {
+        if (init_test_case_parser() || init_input_parser()) fatal("init");
+        int result = check_bounds();
+        free_input_parser();
+        free_test_case_parser();
+        return live_bytes ? 66 : result;
+    }
     if (argc > 1 && !strcmp(argv[1], "terminal")) return terminal_admission_scenario(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "attempt")) return attempt_scenario(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "trace")) return trace_scenario(argc, argv);
@@ -762,7 +799,7 @@ int main(int argc, char **argv)
         size_t offset = 0;
         while (count) {
             size_t requested = count < step ? count : step;
-            ssize_t ret = feed(data + offset, requested);
+            ssize_t ret = feed(data + offset, requested, offset);
             if (ret <= 0 || (size_t)ret > requested) { status = 65; break; }
             offset += (size_t)ret;
             count -= (size_t)ret;

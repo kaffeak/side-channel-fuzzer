@@ -154,7 +154,7 @@ def _callback_unit() -> str:
         parts.append(f"#line {line} {json.dumps(str(path))}\n{match.group()}\n")
         if name.endswith("_unlocked"):
             callback = name.removesuffix("_unlocked")
-            wrappers = re.findall(rf"^RVZR_LOCKED_(?:SHOW|STORE|BIN_READ)\({callback}\)$",
+            wrappers = re.findall(rf"^RVZR_LOCKED_(?:SHOW|STORE|BIN)\({callback}\)$",
                                   source, re.MULTILINE)
             if len(wrappers) != 1:
                 raise RuntimeError(f"Cannot isolate production wrapper for {callback}")
@@ -163,23 +163,32 @@ def _callback_unit() -> str:
                  'bool host_callback_lock_held(void) { return executor_mutex.held; }\n'
                  'static void check_callback_unlock(size_t before)\n'
                  '{ if (executor_mutex.held || executor_mutex.entries != before + 1) abort(); }\n'
-                 'ssize_t host_test_case_store(const char *buf, size_t count)\n'
+                 'ssize_t host_test_case_store(char *buf, loff_t pos, size_t count)\n'
                  '{ size_t before = executor_mutex.entries;\n'
-                 '  ssize_t ret = test_case_store(NULL, NULL, buf, count);\n'
+                 '  ssize_t ret = test_case_store(NULL, NULL, NULL, buf, pos, count);\n'
                  '  check_callback_unlock(before); return ret; }\n'
-                 'ssize_t host_inputs_store(const char *buf, size_t count)\n'
+                 'ssize_t host_inputs_store(char *buf, loff_t pos, size_t count)\n'
                  '{ size_t before = executor_mutex.entries;\n'
-                 '  ssize_t ret = inputs_store(NULL, NULL, buf, count);\n'
+                 '  ssize_t ret = inputs_store(NULL, NULL, NULL, buf, pos, count);\n'
                  '  check_callback_unlock(before); return ret; }\n'
                  'ssize_t host_trace_show(char *buf)\n'
                  '{ size_t before = executor_mutex.entries;\n'
                  '  ssize_t ret = trace_show(NULL, NULL, buf);\n'
                  '  check_callback_unlock(before); return ret; }\n')
-    for name in ("inputs_show", "print_data_base_show", "print_code_base_show"):
+    parts.append('ssize_t host_inputs_show(char *buf)\n'
+                 '{ size_t before = executor_mutex.entries;\n'
+                 '  ssize_t ret = inputs_show(NULL, NULL, NULL, buf, 0, PAGE_SIZE);\n'
+                 '  check_callback_unlock(before); return ret; }\n')
+    for name in ("print_data_base_show", "print_code_base_show"):
         parts.append(f'ssize_t host_{name}(char *buf)\n'
                      '{ size_t before = executor_mutex.entries;\n'
                      f'  ssize_t ret = {name}(NULL, NULL, buf);\n'
                      '  check_callback_unlock(before); return ret; }\n')
+    parts.append('ssize_t host_read_at(bool status, char *buf, loff_t pos, size_t count)\n'
+                 '{ size_t before = executor_mutex.entries;\n'
+                 '  ssize_t ret = (status ? inputs_show : test_case_bin_read)\n'
+                 '      (NULL, NULL, NULL, buf, pos, count);\n'
+                 '  check_callback_unlock(before); return ret; }\n')
     parts.append('ssize_t host_test_case_bin_read(char *buf)\n'
                  '{ size_t before = executor_mutex.entries;\n'
                  '  ssize_t ret = test_case_bin_read(NULL, NULL, NULL, buf, 0, PAGE_SIZE);\n'
@@ -203,10 +212,11 @@ class KernelUploadParserBaselineTest(unittest.TestCase):  # pylint: disable=too-
     def test_all_sysfs_callbacks_use_locked_wrappers(self) -> None:
         source = (_KERNEL / "main.c").read_text(encoding="utf-8")
         attributes = re.findall(r"__ATTR\(\w+,\s*\d+,\s*(\w+),\s*(\w+)\)", source)
+        attributes.extend(re.findall(r"__BIN_ATTR\(\w+, \d+, (\w+), (\w+), 0\)", source))
         callbacks = {name for pair in attributes for name in pair if name != "NULL"}
         callbacks.update(name + "_read" for name in
                          re.findall(r"__BIN_ATTR_RO\((\w+),\s*\d+\)", source))
-        wrappers = re.findall(r"^RVZR_LOCKED_(?:SHOW|STORE|BIN_READ)\((\w+)\)$",
+        wrappers = re.findall(r"^RVZR_LOCKED_(?:SHOW|STORE|BIN)\((\w+)\)$",
                               source, re.MULTILINE)
         self.assertEqual(len(callbacks), 20)
         self.assertCountEqual(wrappers, callbacks)
@@ -236,11 +246,6 @@ class KernelUploadParserBaselineTest(unittest.TestCase):  # pylint: disable=too-
         self.assertEqual(initialization.count("mutex_unlock(&executor_mutex);"), 1)
         self.assertLess(initialization.index("mutex_unlock(&executor_mutex);"),
                         initialization.index("remove_executor_interfaces();"))
-
-    def setUp(self) -> None:
-        if self._testMethodName == "test_recovery_interrupted_rdbf_safety_invariant":
-            # setUp failures are NOT expected failures: never hide sanitizer/process/JSON errors.
-            _, self._recovery_safety_records = self.recovery_records("rdbf-interrupted")
 
     @classmethod
     def setUpClass(cls) -> None:  # pylint: disable=too-many-locals
@@ -756,43 +761,33 @@ bool host_input_idle(void) {
             print(json.dumps({"recover": scenario, "records": records, "stderr": result.stderr}))
         return result.stderr, records[1:-1]
 
-    def test_recovery_legacy_risk_interrupted_rdbf_header_completes_old_batch(self) -> None:
-        # Evidence of a defect, not a specification that this retry or admission is safe.
+    def test_binary_callback_bounds(self) -> None:
+        result = subprocess.run([str(self.binary), "bounds"], capture_output=True, text=True,
+                                timeout=5, check=False,
+                                env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0:halt_on_error=1"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "bounds ok")
+
+    def test_interrupted_batch_can_be_replaced_in_full(self) -> None:
+        _, records = self.recovery_records("rdbf-replace")
+        retry = self.check_input_upload(records, 2, [16, 16, 4096, 4096, 4096])
+        self.assertTrue(retry[-1]["inputs_ready"])
+        self.assertEqual(retry[-1]["hash"], _hash(self.fixtures["rdbf"][1]))
+        self.check_fresh_single_trace(records[-1], calls=1)
+
+    def test_recovery_interrupted_rdbf_safety_invariant(self) -> None:
         stderr, records = self.recovery_records("rdbf-interrupted")
-        self.assertEqual(stderr.count("Assertion failed: tc_ready && inputs_ready"), 1)
+        self.assertEqual(stderr.count("Assertion failed: tc_ready && inputs_ready"), 2)
         partial = self.check_input_upload(records, 1, [16, 16, 4096, 4096, 4088])
         self.assertEqual(partial[-1]["cursor"], 12312)
         self.assertTrue(partial[-1]["receiving"])
-        self.assertFalse(partial[-1]["inputs_ready"])
-        retry = self.check_input_upload(records, 2, [8])[0]
-        self.assertEqual(retry["requested"], 16)
-        self.assertEqual(retry["cursor"], 12320)
-        self.assertTrue(retry["finished"])
-        self.assertFalse(retry["receiving"])
-        self.assertTrue(retry["inputs_ready"])
-        # Independent bytes: the old payload's missing tail was replaced by a new actor-count word.
-        mixed = self.fixtures["rdbf"][1][:-8] + self.fixtures["rdbf"][0].read_bytes()[:8]
-        self.assertEqual(retry["hash"], _hash(mixed))
-        self.assertNotEqual(retry["hash"], _hash(self.fixtures["rdbf"][1]))
-        self.assertEqual(retry["allocation_attempts"], partial[-1]["allocation_attempts"])
-        self.assertEqual(retry["sandbox_calls"], 1)
-        self.assertEqual(retry["code_calls"], 1)
-        self.assertEqual(retry["trace_calls"], 0)
-        traces = [r for r in records if r["event"] == "trace"]
-        self.check_rejected_trace(traces[0], trace_calls=0, inputs_completed=False)
-        self.assertEqual(traces[1]["ret"], 17)  # The actual callback admits the mixed batch.
-        self.assertEqual(traces[1]["trace_calls"], 1)
-
-    @unittest.expectedFailure
-    def test_recovery_interrupted_rdbf_safety_invariant(self) -> None:
-        # Pending production correction: process/sanitizer validation ran in setUp, outside
-        # expectedFailure. Only the known admission safety assertions may fail here.
-        records = self._recovery_safety_records
-        retry = [r for r in records if r["event"] == "feed" and r["upload_id"] == 2]
-        self.assertFalse(retry[-1]["inputs_ready"], "Retry must not validate mixed old/new bytes")
-        self.assertEqual(records[-1]["ret"], -errno.EIO)
-        self.assertEqual(records[-1]["trace_calls"], 0)
-        self.assertTrue(records[-1]["buffer_unchanged"])
+        retry = self.check_input_upload(records, 2, [16])[0]
+        self.assertEqual(retry["cursor"], 16)
+        self.assertTrue(retry["receiving"])
+        self.assertFalse(retry["finished"])
+        self.assertFalse(retry["inputs_ready"])
+        for trace in (r for r in records if r["event"] == "trace"):
+            self.check_rejected_trace(trace, trace_calls=0, inputs_completed=False)
 
     def test_recovery_valid_rdbf_after_actor_mismatch(self) -> None:
         stderr, records = self.recovery_records("rdbf-error")
@@ -819,31 +814,20 @@ bool host_input_idle(void) {
         self.check_rejected_trace(traces[0], trace_calls=0)
         self.check_fresh_single_trace(traces[1], calls=1)
 
-    def test_recovery_interrupted_rcbf_retry_is_not_a_new_header(self) -> None:
-        stderr, records = self.recovery_records("rcbf-interrupted")
-        self.assertIn("consumed_bytes (8) != count (16)", stderr)
+    def test_recovery_interrupted_rcbf_retry_starts_new_header(self) -> None:
+        _, records = self.recovery_records("rcbf-interrupted")
         feeds = [r for r in records if r["event"] == "feed"]
-        self.assertEqual([r["parser_ret"] for r in feeds], [16, 48, 96, 24, 28, -errno.EIO])
-        self.assertEqual([r["callback_ret"] for r in feeds], [r["parser_ret"] for r in feeds])
-        partial, retry = feeds[-2:]
-        self.assertEqual(partial["cursor"], 212)
-        self.assertTrue(partial["receiving"])
-        self.assertEqual(retry["requested"], 16)
-        self.assertEqual(retry["cursor"], 220)
-        self.assertTrue(retry["finished"])
-        self.assertFalse(retry["receiving"])
-        self.assertIsNone(retry["consumed"])
-        self.assertIsNone(retry["hash"])
-        self.assertEqual(retry["allocation_attempts"], partial["allocation_attempts"])
+        self.assertEqual([r["parser_ret"] for r in feeds], [16, 48, 96, 24, 28, 16])
+        self.assertEqual(feeds[-2]["cursor"], 212)
+        self.assertEqual(feeds[-1]["cursor"], 16)
+        self.assertTrue(feeds[-1]["receiving"])
         for record in feeds:
             self.assertFalse(record["tc_ready"])
             self.assertFalse(record["inputs_ready"])
             self.assertEqual(record["sandbox_calls"], 0)
             self.assertEqual(record["code_calls"], 0)
-            self.assertEqual(record["trace_calls"], 0)
-        traces = [r for r in records if r["event"] == "trace"]
-        self.check_rejected_trace(traces[0], trace_calls=0, tc_completed=False)
-        self.check_rejected_trace(traces[1], trace_calls=0)
+        for trace in (r for r in records if r["event"] == "trace"):
+            self.check_rejected_trace(trace, trace_calls=0, tc_completed=False)
 
     def failure_records(self, stage: str, replacement: bool) -> Tuple[str, List[Dict[str, Any]]]:
         environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:halt_on_error=1",

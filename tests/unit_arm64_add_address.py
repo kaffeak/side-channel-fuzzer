@@ -9,6 +9,7 @@ See arm64/README.add-address.md for the complete typed trace oracle and limits.
 
 from contextlib import ExitStack
 from copy import deepcopy
+from itertools import combinations
 from pathlib import Path
 import shutil
 import struct
@@ -198,6 +199,90 @@ class ARM64AddAddressTest(unittest.TestCase):
                     else:
                         self.assertEqual(traces[0].get_typed(), changed.get_typed())
         self.assert_address_metadata()
+
+    def test_contract_dependent_comparison_pairs(self) -> None:
+        """Compare full typed traces for the same eight inputs in both model views."""
+        # pylint: disable=too-many-locals,too-many-statements
+        self.assertEqual(self.case.n_actors(), 1)
+        size = self.case.get_sections()[0].get_elf_data()["size"]
+        program = self.case.get_obj().to_bytes(size, b'\x90')
+        self.assertEqual(len(program), 88)
+        inputs = {f"{letter}{selector}": address_input(selector, left, right)
+                  for selector in (0, 1)
+                  for letter, (left, right) in zip("ABCD", _PAIRS)}
+        wires = {name: data.tobytes() for name, data in inputs.items()}
+        self.assertEqual(len(set(wires.values())), 8)
+        self.assertEqual({len(wire) for wire in wires.values()}, {12288})
+        pairs = list(combinations(sorted(inputs), 2))
+        self.assertEqual(len(pairs), 28)
+        predicted = {
+            "seq": [("A0",), ("A1", "B1", "C1", "D1"), ("B0", "C0", "D0")],
+            "cond": [("A0",), ("A1",), ("B0", "C0", "D0"), ("B1", "C1", "D1")],
+        }
+        eligible = {}
+        states = {}
+        grouping_mismatches = []
+        evaluations = 0
+        for clause, expected_classes in predicted.items():
+            expected_pairs = {pair for group in expected_classes for pair in combinations(group, 2)}
+            forward = {}
+            for order in (list(inputs), list(reversed(inputs))):
+                model = make_model(clause, self.case)
+                self.assertEqual((CONF.model_backend, CONF.contract_observation_clause,
+                                  CONF.model_max_spec_window), ("unicorn", "ct", 32))
+                self.assertEqual(bytes(model.emulator.mem_read(_CODE, size)), program)
+                typed = {}
+                by_trace: dict[Tuple[CTraceEntry, ...], List[str]] = {}
+                by_hash: dict[int, List[str]] = {}
+                for name in order:
+                    data = inputs[name]
+                    self.assertEqual(data.tobytes(), wires[name])
+                    # observe checks the complete oracle, rollback and clean final state.
+                    trace, _ = self.observe(model, data, speculative=clause == "cond")
+                    evaluations += 1
+                    typed[name] = tuple(trace.get_typed())
+                    by_trace.setdefault(typed[name], []).append(name)
+                    by_hash.setdefault(hash(trace), []).append(name)
+                    state = (tuple(int(model.emulator.reg_read(reg)) for reg in _REGS),
+                             bytes(model.emulator.mem_read(_MAIN, 4096)))
+                    if wires[name] in states:
+                        self.assertEqual(state, states[wires[name]], (clause, name))
+                    else:
+                        states[wires[name]] = state
+                self.assertEqual(bytes(model.emulator.mem_read(_CODE, size)), program)
+                self.assertEqual(self.case.get_obj().to_bytes(size, b'\x90'), program)
+                self.assertEqual({key: data.tobytes() for key, data in inputs.items()}, wires)
+
+                classes = sorted(tuple(sorted(group)) for group in by_trace.values())
+                self.assertEqual(classes, expected_classes)
+                # Enumerate independently of grouping, including all cross-class pairs.
+                observed = {(a, b) for a, b in pairs if typed[a] == typed[b]}
+                self.assertEqual(observed, expected_pairs)
+                if not forward:
+                    forward = typed
+                    eligible[clause] = observed
+                else:
+                    self.assertEqual(typed, forward)
+                    self.assertEqual(observed, eligible[clause])
+                # Diagnostic only: ContractEqClass.build_contract_classes uses hash(ctrace).
+                hashed = sorted(tuple(sorted(group)) for group in by_hash.values())
+                if hashed != classes:
+                    grouping_mismatches.append((clause, order, hashed, classes))
+                print(clause, order, classes, "hash grouping agrees:", hashed == classes)
+
+        self.assertEqual(evaluations, 32)
+        print(evaluations, "evaluations,", len(states), "distinct inputs")
+        seq, cond = eligible["seq"], eligible["cond"]
+        self.assertEqual((len(seq), len(cond)), (9, 6))
+        self.assertEqual(seq - cond, {("A1", "B1"), ("A1", "C1"), ("A1", "D1")})
+        self.assertFalse(cond - seq)
+        self.assertIn(("B1", "C1"), seq & cond)
+        self.assertNotIn(("A0", "B0"), seq | cond)
+        self.assertNotIn(("A0", "A1"), seq | cond)
+        print("pair seq cond")
+        for pair in pairs:
+            print("-".join(pair), int(pair in seq), int(pair in cond))
+        self.assertEqual(grouping_mismatches, [], "hash grouping-key mismatch")
 
     def assert_address_metadata(self) -> None:
         instructions = self.case.get_obj().instruction_map()[0]

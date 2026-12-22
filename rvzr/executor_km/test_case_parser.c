@@ -53,7 +53,7 @@ static int __batch_tc_parsing_start(const char *buf)
 
     // Get the number the number of actors
     uint64_t new_n_actors = ((uint64_t *)buf)[0];
-    ASSERT(new_n_actors > 0, "__batch_tc_parsing_start");
+    ASSERT(new_n_actors > 0 && new_n_actors <= MAX_SECTIONS, "__batch_tc_parsing_start");
     ret += 8;
 
     // Get the number of symbols
@@ -116,7 +116,7 @@ static int __batch_tc_parsing_end(void)
     // Make sure that macros in the symbol table are ordered by owner and offset;
     // the symbol table contains measurement start/end; and contains the main function at offset 0
     bool macros_ordered = true;
-    bool has_start, has_end = false;
+    bool has_start = false, has_end = false;
     bool has_main = false;
     tc_symbol_entry_t *prev_e = NULL;
     for (tc_symbol_entry_t *e = test_case->symbol_table; e < test_case->symbol_table + n_symbols;
@@ -137,6 +137,12 @@ static int __batch_tc_parsing_end(void)
                 macros_ordered = false;
         }
 
+        if (e->owner >= n_actors)
+            return -EINVAL;
+        if ((e->id == MACRO_SET_K2U_TARGET || e->id == MACRO_SET_U2K_TARGET ||
+             e->id == MACRO_SET_H2G_TARGET || e->id == MACRO_SET_G2H_TARGET) &&
+            (e->args & 0xFF) >= n_actors)
+            return -EINVAL;
         // check targets
         if (e->id == MACRO_SET_K2U_TARGET)
             ASSERT((actors[e->args & 0xFF].pl == PL_USER), "__batch_tc_parsing_end");
@@ -197,12 +203,17 @@ ssize_t parse_test_case_buffer(const char *buf, size_t count, bool *finished)
     ssize_t consumed_bytes = 0;
     ssize_t byte_id = 0;
 
+    if (!test_case)
+        return -ENOMEM;
     int actor_table_end = TC_HEADER_SIZE + test_case->actor_table_size;
     int symbol_table_end = actor_table_end + test_case->symbol_table_size;
     int metadata_end = symbol_table_end + test_case->metadata_size;
 
     if (!_is_receiving_test_case) // Starting a a new batch
     {
+        if (count < TC_HEADER_SIZE)
+            return -EINVAL;
+        curr_section_id = 0;
         consumed_bytes = __batch_tc_parsing_start(buf);
         if (consumed_bytes != TC_HEADER_SIZE) {
             PRINT_ERRS("parse_test_case_buffer", "Error parsing header\n");
@@ -306,6 +317,8 @@ ssize_t parse_test_case_buffer(const char *buf, size_t count, bool *finished)
 /// Getter for _is_receiving_test_case
 ///
 bool tc_parsing_completed(void) { return !_is_receiving_test_case; }
+
+uint64_t tc_upload_offset(void) { return tc_parsing_completed() ? 0 : _cursor; }
 
 // =================================================================================================
 

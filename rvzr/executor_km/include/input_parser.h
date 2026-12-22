@@ -42,6 +42,7 @@ input_fragment_t *get_input_fragment(uint64_t input_id, uint64_t actor_id);
 input_fragment_t *get_input_fragment_unsafe(uint64_t input_id, uint64_t actor_id);
 ssize_t parse_input_buffer(const char *buf, size_t count, bool *finished);
 bool input_parsing_completed(void);
+uint64_t input_upload_offset(void);
 
 int init_input_parser(void);
 // Explicit destructive stream reset, not readiness publication or sandbox cleanup.

@@ -202,8 +202,7 @@ static int allocate_code(size_t n_actors)
     code_data.last_permission_result =
         set_memory_x((unsigned long)code_data.base, code_data.permission_pages);
     code_data.last_permission_request = CODE_PERMISSION_X;
-
-    return 0;
+    return code_data.last_permission_result;
 }
 
 /// @brief Clears out the code area from previous executions and fills the area with NOPs
@@ -229,11 +228,17 @@ void reset_code_area(void)
 
 int allocate_sandbox(void)
 {
-    int err = 0;
-    static int old_n_actors = 1;
+    int err = invalidate_host_pte_cache();
+    CHECK_ERR("invalidate_host_pte_cache");
+    ASSERT(n_actors && n_actors <= MAX_ACTORS, "allocate_sandbox");
 
-    // Allocate sandbox in host memory
-    if (old_n_actors < n_actors) {
+    // A previous growth attempt may have released either backing allocation.
+    if (!sandbox->data || !sandbox->code || util_data.actor_capacity < n_actors ||
+        code_data.actor_capacity < n_actors || code_data.last_permission_result) {
+        sandbox->data = NULL;
+        sandbox->util = NULL;
+        sandbox->code = NULL;
+        loaded_test_case_entry = NULL;
         err = allocate_util_and_data(n_actors);
         CHECK_ERR("allocate_util_and_data");
 
@@ -244,7 +249,8 @@ int allocate_sandbox(void)
         CHECK_ERR("init_sandbox_pointers");
     }
 
-    // Make sure that everything is property initialized
+    ASSERT(util_data.actor_capacity >= n_actors && code_data.actor_capacity >= n_actors,
+           "allocate_sandbox");
     memset(util_data.vaddr_aligned, 0, sizeof(util_t) + n_actors * sizeof(actor_data_t));
 
     err = cache_host_pteps();
@@ -258,7 +264,7 @@ int allocate_sandbox(void)
         err = map_sandbox_to_guest_memory();
         CHECK_ERR("map_sandbox_to_guest_memory");
     }
-    old_n_actors = n_actors;
+
 
     return err;
 }

@@ -41,6 +41,7 @@
 #include "vmx.h"
 #elif defined(ARCH_ARM)
 #include <asm/cpufeature.h>
+#include <linux/of.h>
 #endif
 
 // =================================================================================================
@@ -133,7 +134,7 @@ static DEFINE_MUTEX(executor_mutex);
         return ret;                                                                              \
     }
 
-#define RVZR_LOCKED_BIN_READ(name)                                                                 \
+#define RVZR_LOCKED_BIN(name)                                                                      \
     static ssize_t name(struct file *file, struct kobject *kobj, bin_attr_t *bin_attr, char *to,     \
                         loff_t pos, size_t count)                                                 \
     {                                                                                            \
@@ -159,9 +160,10 @@ static struct kobj_attribute trace_attribute = __ATTR(trace, 0664, trace_show, N
 
 /// Loading a test case
 ///
-static ssize_t test_case_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
-                               size_t count);
-static struct kobj_attribute test_case_attribute = __ATTR(test_case, 0666, NULL, test_case_store);
+static ssize_t test_case_store(struct file *file, struct kobject *kobj,
+                                  bin_attr_t *bin_attr, char *buf, loff_t pos, size_t count);
+static struct bin_attribute test_case_attribute =
+    __BIN_ATTR(test_case, 0666, NULL, test_case_store, 0);
 
 static ssize_t test_case_bin_read(struct file *file, struct kobject *kobj, bin_attr_t *bin_attr,
                                   char *to, loff_t pos, size_t count);
@@ -169,10 +171,12 @@ static struct bin_attribute test_case_bin_attribute = __BIN_ATTR_RO(test_case_bi
 
 /// Loading inputs
 ///
-static ssize_t inputs_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
-                            size_t count);
-static ssize_t inputs_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf);
-static struct kobj_attribute inputs_attribute = __ATTR(inputs, 0666, inputs_show, inputs_store);
+static ssize_t inputs_store(struct file *file, struct kobject *kobj,
+                                  bin_attr_t *bin_attr, char *buf, loff_t pos, size_t count);
+static ssize_t inputs_show(struct file *file, struct kobject *kobj,
+                                  bin_attr_t *bin_attr, char *buf, loff_t pos, size_t count);
+static struct bin_attribute inputs_attribute =
+    __BIN_ATTR(inputs, 0666, inputs_show, inputs_store, 0);
 
 /// Setting the number of warm up rounds
 ///
@@ -261,8 +265,6 @@ static struct kobj_attribute dbg_guest_page_tables_attribute =
 
 static struct attribute *sysfs_attributes[] = {
     &trace_attribute.attr,
-    &test_case_attribute.attr,
-    &inputs_attribute.attr,
     &warmups_attribute.attr,
     &print_data_base_attribute.attr,
     &print_code_base_attribute.attr,
@@ -280,6 +282,8 @@ static struct attribute *sysfs_attributes[] = {
 };
 
 static struct bin_attribute *bin_sysfs_attributes[] = {
+    &test_case_attribute,
+    &inputs_attribute,
     &test_case_bin_attribute, //
     NULL,                     /* need to NULL terminate the list of attributes */
 };
@@ -319,7 +323,8 @@ static ssize_t trace_show_unlocked(struct kobject *kobj, struct kobj_attribute *
     // print the results, but make sure we can continue later if we run out of space in buf
     for (; next_measurement_id >= 0; next_measurement_id--) {
         // check if the output buffer still has space
-        if (count >= (4096 - 128))
+        // Six 20-digit values with separators, plus the final done line and NUL.
+        if ((size_t)count > PAGE_SIZE - 6 * 21 - sizeof("done\n"))
             return count; // we will continue in the next call of this function
 
         measurement_t m = measurements[next_measurement_id];
@@ -363,14 +368,28 @@ static int check_test_case_compat(void)
     return err;
 }
 
-static ssize_t test_case_store_unlocked(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
-                               size_t count)
+static ssize_t test_case_store_unlocked(struct file *file, struct kobject *kobj,
+                                  bin_attr_t *bin_attr, char *buf, loff_t pos, size_t count)
 {
     int err = 0;
     // Invalidate the previous preparation before the parser can modify test-case state.
     tc_ready = false;
     inputs_ready = false;
     next_measurement_id = -1;
+
+    // A fresh open starts at offset zero. Never append its header to an old stream.
+    if (!input_parsing_completed()) {
+        err = reset_input_parser();
+        if (err)
+            return err;
+    }
+    if (!pos && !tc_parsing_completed()) {
+        err = reset_test_case_parser();
+        if (err)
+            return err;
+    }
+    if (pos < 0 || (uint64_t)pos != tc_upload_offset())
+        return -EINVAL;
 
     bool finished = false;
     ssize_t consumed_bytes = parse_test_case_buffer(buf, count, &finished);
@@ -395,30 +414,39 @@ static ssize_t test_case_store_unlocked(struct kobject *kobj, struct kobj_attrib
     tc_ready = true;
     return consumed_bytes;
 }
-RVZR_LOCKED_STORE(test_case_store)
+RVZR_LOCKED_BIN(test_case_store)
 
 static ssize_t test_case_bin_read_unlocked(struct file *file, struct kobject *kobj, bin_attr_t *bin_attr,
                                   char *to, loff_t pos, size_t count)
 {
-    loff_t max_pos = n_actors * sizeof(actor_code_t);
-    if (pos > max_pos)
+    if (!tc_ready || !loaded_test_case_entry)
+        return -EIO;
+    if (pos < 0)
+        return -EINVAL;
+    size_t size = n_actors * sizeof(actor_code_t);
+    if ((uint64_t)pos >= size || !count)
         return 0;
-
-    loff_t chunk_end = pos + PAGE_SIZE;
-    if (chunk_end > max_pos)
-        chunk_end = max_pos;
-    count = chunk_end - pos;
+    if (count > size - pos)
+        count = size - pos;
     memcpy(to, &loaded_test_case_entry[pos], count);
     return count;
 }
-RVZR_LOCKED_BIN_READ(test_case_bin_read)
+RVZR_LOCKED_BIN(test_case_bin_read)
 
-static ssize_t inputs_store_unlocked(struct kobject *kobj, struct kobj_attribute *attr, const char *buf,
-                            size_t count)
+static ssize_t inputs_store_unlocked(struct file *file, struct kobject *kobj,
+                                  bin_attr_t *bin_attr, char *buf, loff_t pos, size_t count)
 {
     inputs_ready = false;
     next_measurement_id = -1;
     ASSERT(tc_ready, "inputs_store");
+
+    if (!pos && !input_parsing_completed()) {
+        int err = reset_input_parser();
+        if (err)
+            return err;
+    }
+    if (pos < 0 || (uint64_t)pos != input_upload_offset())
+        return -EINVAL;
 
     bool finished = false;
     ssize_t consumed_bytes = parse_input_buffer(buf, count, &finished);
@@ -430,14 +458,22 @@ static ssize_t inputs_store_unlocked(struct kobject *kobj, struct kobj_attribute
     }
     return consumed_bytes;
 }
-RVZR_LOCKED_STORE(inputs_store)
+RVZR_LOCKED_BIN(inputs_store)
 
-static ssize_t inputs_show_unlocked(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+static ssize_t inputs_show_unlocked(struct file *file, struct kobject *kobj,
+                                  bin_attr_t *bin_attr, char *buf, loff_t pos, size_t count)
 {
-    // FIXME: not implemented yet. See Flavien's branch for a reference implementation
-    return sprintf(buf, "%d\n", inputs_ready);
+    if (pos < 0)
+        return -EINVAL;
+    if (pos >= 2 || !count)
+        return 0;
+    const char *status = inputs_ready ? "1\n" : "0\n";
+    if (count > 2 - (size_t)pos)
+        count = 2 - (size_t)pos;
+    memcpy(buf, status + pos, count);
+    return count;
 }
-RVZR_LOCKED_SHOW(inputs_show)
+RVZR_LOCKED_BIN(inputs_show)
 
 static ssize_t warmups_show_unlocked(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
@@ -455,7 +491,9 @@ RVZR_LOCKED_STORE(warmups_store)
 
 static ssize_t print_data_base_show_unlocked(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-    return sprintf(buf, "%llx\n", (long long unsigned)&sandbox->data[0]);
+    if (!sandbox || !sandbox->data)
+        return -EIO;
+    return sprintf(buf, "%llx\n", (long long unsigned)sandbox->data);
 }
 RVZR_LOCKED_SHOW(print_data_base_show)
 
@@ -748,6 +786,19 @@ static void remove_executor_interfaces(void)
 static int __init executor_init_resources(void)
 {
     int err = 0;
+
+    // Active mapping and assembly offsets still require 4 KiB kernel pages.
+    if (PAGE_SIZE != 4096) {
+        pr_err("rvzr_executor: unsupported kernel page size %lu\n", (unsigned long)PAGE_SIZE);
+        return -EOPNOTSUPP;
+    }
+
+#ifdef ARCH_ARM
+    if (of_machine_is_compatible("apple,t8103")) {
+        pr_err("rvzr_executor: Apple M1 lacks the required PMUv3 observer backend\n");
+        return -EOPNOTSUPP;
+    }
+#endif
 
     // Get CPU information and store in a global variable for future references
     cpuinfo = get_cpuinfo();
